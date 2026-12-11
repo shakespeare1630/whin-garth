@@ -31,7 +31,7 @@ or any failure of this module's own code returns the module as it was; transport
 
 The photo-fit helpers at the end of this file (fallback_mask, fallback_frame, probe_low and their constants) take no
 part in pitch(): quarterfit.py (the three-quarter-view fit of the module to ship) and the low-object probe of the
-in-chain tilt (pipeline.draft_low_tilt) use them.
+ship-time tilt (pipeline.draft_low_tilt) use them.
 """
 from __future__ import annotations
 

@@ -734,17 +734,13 @@ def normalize(source: str, wrapper: str = WRAPPER) -> str:
     return inner + "\n" + wrapper
 
 
-# In-chain low-object tilt (Pipeline.pitch_chain): an object whose box (THREE.Box3 of the whole object) is less than
-# LOW_TILT_HEIGHT as high as its larger width and depth, and not long and thin (its smaller width and depth at least
-# LOW_TILT_THIN of the larger), is tilted LOW_TILT degrees toward the cameras. Decided on the first draft by a probe render
-# (draft_low_tilt); once on, the rule itself runs in the wrapper of every later module (low_tilt_block), and the
-# module-writing system text gets LOW_TILT_NOTICE.
-LOW_TILT = 15
+# Ship-time low-object tilt (Pipeline.low_tilt): where the photo pass leaves the module to ship level, an object whose box
+# (THREE.Box3 of the whole object) is less than LOW_TILT_HEIGHT as high as its larger width and depth, and not long and
+# thin (its smaller width and depth at least LOW_TILT_THIN of the larger), is tilted LOW_TILT degrees toward the cameras.
+# Decided by one probe render (draft_low_tilt); the rule itself runs in the shipped module's wrapper (low_tilt_block).
+LOW_TILT = 22
 LOW_TILT_HEIGHT = Fraction(1, 2)
 LOW_TILT_THIN = Fraction(1, 4)
-LOW_TILT_NOTICE = ("\n\nAUTOMATIC TILT: an object whose height is less than half of its width or depth is tilted "
-                   f"{LOW_TILT} degrees toward the cameras automatically, in every render and in the delivered model; do not "
-                   "add that tilt and do not correct it.")
 
 
 def low_tilt_block(probe: bool = False) -> str:
@@ -786,7 +782,7 @@ def draft_low_tilt(render: tilt.Render, source: str) -> int:
         low = tilt.probe_low(render(probe, tilt.FB_PROBE))
     except tilt.PASS_THROUGH:
         raise
-    except Exception:  # noqa: BLE001  the decision only ever turns the chain's renders; it must never cost one
+    except Exception:  # noqa: BLE001  the decision only ever turns the module to ship; it must never cost one
         return 0
     return LOW_TILT if low else 0
 
@@ -820,12 +816,8 @@ class Pipeline:
         self.salt = 0
         self.end_others: list[Candidate] = []  # set by run_stages before the end steps
         self.capped: set[int] = set()  # request ids whose reply stopped at its output cap (incomplete, reason max_output_tokens)
-        self.chain_pitch = 0  # degrees of the in-chain tilt decided on the first draft (pitch_chain); 0: none
-        self.chain_plain = WRAPPER  # with the in-chain tilt: the shipped-form wrapper without it (modules that pitch themselves)
 
     def wrap(self, raw: str, wrapper: str | None = None) -> str:
-        if wrapper is None and self.chain_pitch and selfpitch.keeps_own_pitch(raw):
-            wrapper = self.chain_plain  # the module pitches its whole object itself: its own pitch, never a second one
         return normalize(raw, self.wrapper if wrapper is None else wrapper)
 
     def merge_call(self, request_id: int, parent: Candidate, child: Candidate) -> Call:
@@ -1421,7 +1413,6 @@ class Pipeline:
                 merged = survivors[0]
                 survivors[0] = self.merged_pick(pool, [merged, *drafts], merged, 20 * round_index)
             self.best_so_far = survivors[0].source
-            self.pitch_chain(plan, survivors, [*kept, *drafts])  # renders only: the in-chain tilt, decided once here
             steps = list(routed)
             survivors = self.run_steps(pool, survivors, routed, steps, 0, len(steps))
             survivors = self.run_tail(pool, survivors)  # the plan's tail rounds, before the final select
@@ -1620,62 +1611,12 @@ class Pipeline:
             return None
         return Candidate(f"{winner.name}.fast", source, b"", b"", raw, parent=winner)
 
-    def pitch_chain(self, plan: StagePlan, survivors: list[Candidate], others: list[Candidate]) -> None:
-        """In-chain low-object tilt, decided once, after the draft stage and before round 1, on the module that enters
-        round 1 (survivors[0], the first draft) in its shipped form (the fit wrapper with its bake line), by draft_low_tilt.
-        When the low-object rule holds, the chain's wrapper becomes that shipped form's wrapper with the rule itself before
-        its bake (low_tilt_block, so each later module is tilted LOW_TILT degrees when the rule holds for it), and the
-        module-writing system text gets LOW_TILT_NOTICE. The bake folds the turn into the geometry and the fit centres it
-        and scales it uniformly into the unit box, as for a pitched module at the end. So every later render of the chain
-        (the views and grids of every request, the gate shots, the end renders) and the shipped text carry the tilt, and
-        fitted_last and walk_back ship that form with no ship-time pass (ship_pitch). The modules of the draft stage are
-        rendered again under that wrapper and updated in place (renders only). The tilt lives in the wrapper the pipeline
-        adds, never in a module's own text, so no rewrite can drop it.
-        The model's own pitch is never undone and never pitched again (selfpitch.keeps_own_pitch: a forward X rotation of
-        its whole object, or one that cannot be read): such a first draft gets no in-chain tilt at all, and once the tilt
-        is set, every module that pitches itself is rendered and shipped in the shipped form without it (wrap).
-        When the rule does not hold, the first draft pitches itself, or a module of the draft stage does not render under
-        the tilted wrapper, nothing changes: the renderer's counts are set back to what they were before this step
-        (renders, refusals, give-ups), so every request and every decision after it are exactly those of the pipeline
-        without this step. No model call."""
-        first = survivors[0] if survivors else None
-        if first is None or not first.raw or selfpitch.keeps_own_pitch(first.raw):
-            return
-        counts = (set(self.renderer.rendered), self.renderer.refused, self.renderer.give_ups)
-        shipped_wrapper = chain_wrapper(plan.fill, True)
-        degrees = draft_low_tilt(self.renderer.render, self.wrap(first.raw, shipped_wrapper))
-        wrapper = before_bake(shipped_wrapper, low_tilt_block()) if degrees else None
-        if wrapper is None:
-            self.renderer.rendered, self.renderer.refused, self.renderer.give_ups = counts
-            return
-        unpitched = self.wrapper
-        self.wrapper, self.chain_plain, self.chain_pitch = wrapper, shipped_wrapper, degrees
-        fresh: list[tuple[Candidate, Candidate]] = []
-        seen: set[int] = set()
-        for candidate in (*survivors, *others):
-            if id(candidate) in seen or not candidate.raw:
-                continue
-            seen.add(id(candidate))
-            outcome = self.render_module(candidate.name, self.wrap(candidate.raw), candidate.raw)
-            if not isinstance(outcome, Candidate):
-                self.wrapper, self.chain_plain, self.chain_pitch = unpitched, WRAPPER, 0
-                self.renderer.rendered, self.renderer.refused, self.renderer.give_ups = counts
-                return
-            fresh.append((candidate, outcome))
-        for candidate, outcome in fresh:
-            candidate.source, candidate.front, candidate.sides = outcome.source, outcome.front, outcome.sides
-            candidate.views, candidate.shots = outcome.views, outcome.shots
-        self.best_so_far = first.source
-        self.instructions = self.instructions + LOW_TILT_NOTICE  # every later module-writing request
-
     def ship_pitch(self, source: str, front: bytes) -> str:
-        """The pitch of the module to ship. `source` as it is when the chain carries the in-chain tilt (no second pitch);
-        else the photo-elevation pitch (tilt.pitch), and where that keeps the module unpitched, the three-quarter-view fit
-        (quarterfit.pitch). Renders only, the module as it is unless every check of a pass holds. Both passes read their
-        renders through one cache, so the second repeats no render of the first, and tilt.pitch calls the renderer exactly
-        as without the second pass."""
-        if self.chain_pitch:
-            return source
+        """The pitch of the module to ship: the photo-elevation pitch (tilt.pitch); where that leaves the module level, the
+        three-quarter-view fit (quarterfit.pitch); where that leaves it level too, the low-object tilt (low_tilt). Renders
+        only, the module as it is unless every check of a pass holds; at most one pass changes it, so pitches never stack.
+        The two photo passes read their renders through one cache, so the second repeats no render of the first, and
+        tilt.pitch calls the renderer exactly as without the later passes."""
         made: dict[tuple[str, RenderOptions], bytes] = {}
 
         def once(text: str, options: RenderOptions) -> bytes:
@@ -1686,12 +1627,31 @@ class Pipeline:
         shipped = tilt.pitch(once, self.image, source, front, FRONT_JUDGE)
         if shipped != source:
             return shipped
-        return quarterfit.pitch(once, self.image, source, front, FRONT_JUDGE)
+        shipped = quarterfit.pitch(once, self.image, source, front, FRONT_JUDGE)
+        if shipped != source:
+            return shipped
+        return self.low_tilt(source)
+
+    def low_tilt(self, source: str) -> str:
+        """`source` (the module to ship in its fitted form, left level by the photo pass) with the low-object rule before
+        its bake (low_tilt_block) when the rule holds for it (draft_low_tilt: one probe render), its wrapper turns nothing
+        (no root rotation) and the model does not pitch its whole object itself (selfpitch.keeps_own_pitch: a forward X
+        rotation of selfpitch.MIN_DEGREES or more, or one that cannot be read); else `source` as it is. The rule runs in
+        the wrapper before the bake and the fit: the whole object turns LOW_TILT degrees toward the cameras, then it is
+        baked, centred and scaled uniformly into the unit box. A rejected probe keeps `source`; transport failures propagate
+        as from every other render. No model call."""
+        head = source.rfind(tilt.GENERATE)
+        if head < 0 or "root.rotation" in source[head:] or selfpitch.keeps_own_pitch(source):
+            return source
+        tilted = before_bake(source, low_tilt_block())
+        if tilted is None or draft_low_tilt(self.renderer.render, source) != LOW_TILT:
+            return source
+        return tilted
 
     def fitted_last(self, winner: Candidate, plan: StagePlan) -> str:
         if not winner.raw:
             return winner.source
-        wrapper = None if self.chain_pitch else chain_wrapper(plan.fill, True)  # in-chain tilt: each module's chain form
+        wrapper = chain_wrapper(plan.fill, True)
         exceeded = self.renderer.exceeded
         source = self.wrap(winner.raw, wrapper)
         try:
@@ -1705,7 +1665,7 @@ class Pipeline:
             return shipped  # no end render hit the time limit: exactly as before
         return self.walk_back(winner, wrapper)
 
-    def walk_back(self, winner: Candidate, wrapper: str | None) -> str:
+    def walk_back(self, winner: Candidate, wrapper: str) -> str:
         """An end render of the module to ship hit the validator's time limit (TIMEOUT_EXCEEDED, on any attempt):
         that module is not shipped in any form. Walked back, in the order of lighter (the winner's lineage, latest first,
         then the other survivors' lineages, the draft select's picks and the drafts), skipping a module the stretch checks
