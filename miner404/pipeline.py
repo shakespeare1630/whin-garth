@@ -27,7 +27,7 @@ from openai.types.responses import Response, ResponseInputParam
 from openai.types.responses.response_create_params import ResponseCreateParamsBase
 from witness_client import ExchangePending, RenderOptions, RenderRejected, RenderUnavailable, WitnessError
 
-from . import geocost, patch, photo, prompts, quarterfit, selfpitch, texcost, tilt
+from . import geocost, patch, photo, prompts, selfpitch, texcost, tilt
 from .codefix import fix_module
 from .powfix import fix_unary_pow
 from .budget import (CREDIT_LIMIT, HARD_ROOM, LOW_BUDGET, PRICING, RESERVE_OUTPUT, SAFETY, Budget, exact_case,
@@ -802,9 +802,11 @@ class Pipeline:
         self.wrapper = WRAPPER
         self.closeup: list[dict[str, Any]] = []
         self.instructions = prompts.GENERATE_CHAIN
+        self.slant_routed = False  # True below when the photo shows a long thin object slanting across it
         try:
             if photo.slanted_long_object(image):  # a long thin object slanting across the photo keeps that slant (no calls)
                 self.instructions = prompts.GENERATE_CHAIN_SLANT
+                self.slant_routed = True
         except Exception:  # noqa: BLE001  the photo check only picks the system text; never let it cost a module
             pass
         self.astra_cap = ASTRA_MAX_OUTPUT
@@ -1373,6 +1375,8 @@ class Pipeline:
                 "of it in every version of the module; never drop text that another version had.\n" + "\n".join(lines))
 
     def run_stages(self, plan: StagePlan) -> str:
+        if not self.slant_routed:  # rounds 3 and 5 keep their short guide only when a long thin object slants across the photo
+            plan = replace(plan, steps=tuple(replace(step, nudge=step.nudge.replace(prompts.PLAYBOOK, "")) for step in plan.steps))
         self.plan = plan
         self.renderer.cap = plan.render_cap
         self.wrapper = chain_wrapper(plan.fill)
@@ -1612,22 +1616,10 @@ class Pipeline:
         return Candidate(f"{winner.name}.fast", source, b"", b"", raw, parent=winner)
 
     def ship_pitch(self, source: str, front: bytes) -> str:
-        """The pitch of the module to ship: the photo-elevation pitch (tilt.pitch); where that leaves the module level, the
-        three-quarter-view fit (quarterfit.pitch); where that leaves it level too, the low-object tilt (low_tilt). Renders
-        only, the module as it is unless every check of a pass holds; at most one pass changes it, so pitches never stack.
-        The two photo passes read their renders through one cache, so the second repeats no render of the first, and
-        tilt.pitch calls the renderer exactly as without the later passes."""
-        made: dict[tuple[str, RenderOptions], bytes] = {}
-
-        def once(text: str, options: RenderOptions) -> bytes:
-            if (text, options) not in made:
-                made[text, options] = self.renderer.render(text, options)
-            return made[text, options]
-
-        shipped = tilt.pitch(once, self.image, source, front, FRONT_JUDGE)
-        if shipped != source:
-            return shipped
-        shipped = quarterfit.pitch(once, self.image, source, front, FRONT_JUDGE)
+        """The pitch of the module to ship: the photo-elevation pitch (tilt.pitch), and where that leaves the module level,
+        the low-object tilt (low_tilt). Renders only, the module as it is unless every check of a pass holds; at most one
+        pass changes it, so pitches never stack."""
+        shipped = tilt.pitch(self.renderer.render, self.image, source, front, FRONT_JUDGE)
         if shipped != source:
             return shipped
         return self.low_tilt(source)
